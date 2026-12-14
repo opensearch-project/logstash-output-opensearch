@@ -24,7 +24,7 @@ jobs:
           role-to-assume: ${{ secrets.GET_SECRET_IAM_ROLE }}
           aws-region: us-east-1
       - name: Download signing key
-        run: | 
+        run: |
           aws secretsmanager get-secret-value --secret-id jenkins-opensearchproject-rubygems-private-key --query SecretString --output text > gem-private_key.pem
       - name: Build and package gem artifact
         run: |
@@ -38,3 +38,50 @@ jobs:
           generate_release_notes: true
           files: |
             artifacts.tar.gz
+      - name: Share signed gem with offline pack jobs
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: signed-gem
+          path: dist/logstash-output-opensearch-*.gem
+          if-no-files-found: error
+
+  # Builds one offline plugin pack per Logstash version and attaches it to the release
+  # created above. Runs after the draft release so that a failure here never blocks the
+  # rubygems publication triggered by the draft.
+  offline_pack:
+    needs: draft_release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        # Keep aligned with the Logstash versions tested in CI.yml
+        logstash: ["7.16.3", "7.17.24", "8.3.2", "8.12.1", "8.15.3", "9.6.0"]
+    name: Offline pack for Logstash ${{ matrix.logstash }}
+    env:
+      LOGSTASH_VERSION: ${{ matrix.logstash }}
+    steps:
+      - name: Download signed gem
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: signed-gem
+          path: gem
+      - name: Download and extract Logstash OSS
+        run: |
+          wget --no-verbose "https://artifacts.elastic.co/downloads/logstash/logstash-oss-${LOGSTASH_VERSION}-linux-x86_64.tar.gz"
+          tar xzf "logstash-oss-${LOGSTASH_VERSION}-linux-x86_64.tar.gz"
+      - name: Install plugin and prepare offline pack
+        run: |
+          GEM_FILE="$(ls "$PWD"/gem/logstash-output-opensearch-*.gem)"
+          GEM_VERSION="$(basename "$GEM_FILE" .gem)"
+          GEM_VERSION="${GEM_VERSION#logstash-output-opensearch-}"
+          PACK="$PWD/logstash-output-opensearch-${GEM_VERSION}-logstash-${LOGSTASH_VERSION}-offline.zip"
+          "logstash-${LOGSTASH_VERSION}/bin/logstash-plugin" install "$GEM_FILE"
+          "logstash-${LOGSTASH_VERSION}/bin/logstash-plugin" prepare-offline-pack --overwrite --output "$PACK" logstash-output-opensearch
+          echo "PACK=$PACK" >> "$GITHUB_ENV"
+      - name: Attach offline pack to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" "$PACK" --clobber --repo "$GITHUB_REPOSITORY"
